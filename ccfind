@@ -1,0 +1,761 @@
+#!/usr/bin/env python3
+"""ccfind — find and jump to recent Claude Code sessions.
+
+Sessions live in ~/.claude/projects/<encoded-cwd>/<session-id>.jsonl, where
+<encoded-cwd> is the absolute cwd with '/' replaced by '-'. We surface a list
+ranked by recency and/or relevance, then exec `claude --resume <id>` from
+the session's original cwd so it loads correctly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+# Lines whose user content starts with these tags are local-command noise, not
+# real user prompts — skip when picking a first-prompt fallback or building
+# searchable text.
+NOISE_PREFIXES = (
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+    "<command-stdout>",
+    "<command-stderr>",
+    "<system-reminder>",
+    "Caveat:",
+)
+
+
+@dataclass
+class Session:
+    session_id: str
+    project_dir: Path  # encoded directory under ~/.claude/projects
+    cwd: str | None  # original working directory if recoverable
+    mtime: float
+    title: str | None  # ai-title from the file, if any
+    last_prompt: str | None  # from last-prompt entry
+    first_prompt: str | None  # first non-noise user prompt
+    path: Path | None = None  # source jsonl, kept for the deep-load pass
+
+    @property
+    def display_title(self) -> str:
+        if self.title:
+            return self.title
+        if self.first_prompt:
+            return _synth_title(self.first_prompt)
+        if self.last_prompt:
+            return _synth_title(self.last_prompt)
+        return "(empty session)"
+
+    @property
+    def project_label(self) -> str:
+        if self.cwd:
+            return Path(self.cwd).name or self.cwd
+        # Strip the leading "-" prefix and take the trailing segment.
+        name = self.project_dir.name.lstrip("-")
+        return name.rsplit("-", 1)[-1] if name else self.project_dir.name
+
+    @property
+    def search_blob(self) -> str:
+        parts = [self.title or "", self.first_prompt or "", self.last_prompt or "",
+                 self.project_label, self.cwd or ""]
+        return " ".join(parts).lower()
+
+
+@dataclass
+class SessionDetail:
+    """Richer info loaded only for the top-N rows."""
+    user_turns: int = 0
+    assistant_turns: int = 0
+    first_ts: str | None = None
+    last_ts: str | None = None
+    tool_counts: dict[str, int] = None  # tool_name -> count
+    files_touched: list[str] = None
+    artifacts: list[str] = None  # carti slugs / URLs spotted in Bash
+    last_assistant_text: str | None = None
+
+    def __post_init__(self):
+        if self.tool_counts is None: self.tool_counts = {}
+        if self.files_touched is None: self.files_touched = []
+        if self.artifacts is None: self.artifacts = []
+
+
+def _synth_title(text: str) -> str:
+    text = text.strip().replace("\n", " ")
+    text = re.sub(r"\s+", " ", text)
+    if len(text) > 80:
+        text = text[:77] + "..."
+    return text
+
+
+def _iter_session_files(days: float | None) -> Iterable[Path]:
+    if not PROJECTS_DIR.exists():
+        return
+    cutoff = time.time() - days * 86400 if days is not None else None
+    for project in PROJECTS_DIR.iterdir():
+        if not project.is_dir():
+            continue
+        for jf in project.glob("*.jsonl"):
+            try:
+                st = jf.stat()
+            except OSError:
+                continue
+            if cutoff is not None and st.st_mtime < cutoff:
+                continue
+            yield jf
+
+
+def _extract_content_str(content) -> str | None:
+    """Return user message content as a string, or None if not a plain prompt."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # Tool results etc. — collect any plain text parts.
+        chunks = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                t = part.get("text")
+                if isinstance(t, str):
+                    chunks.append(t)
+        return "\n".join(chunks) if chunks else None
+    return None
+
+
+def _is_noise(text: str) -> bool:
+    s = text.lstrip()
+    return any(s.startswith(p) for p in NOISE_PREFIXES)
+
+
+def _load_session(path: Path) -> Session | None:
+    title = None
+    last_prompt = None
+    first_prompt = None
+    cwd = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = obj.get("type")
+                if t == "ai-title":
+                    v = obj.get("aiTitle")
+                    if isinstance(v, str) and v.strip():
+                        title = v.strip()
+                elif t == "last-prompt":
+                    v = obj.get("lastPrompt")
+                    if isinstance(v, str) and v.strip():
+                        last_prompt = v.strip()
+                elif t == "user" and first_prompt is None:
+                    msg = obj.get("message") or {}
+                    text = _extract_content_str(msg.get("content"))
+                    if text and not _is_noise(text):
+                        first_prompt = text.strip()
+                if cwd is None and isinstance(obj.get("cwd"), str):
+                    cwd = obj["cwd"]
+    except OSError:
+        return None
+    session_id = path.stem
+    return Session(
+        session_id=session_id,
+        project_dir=path.parent,
+        cwd=cwd,
+        mtime=path.stat().st_mtime,
+        title=title,
+        last_prompt=last_prompt,
+        first_prompt=first_prompt,
+        path=path,
+    )
+
+
+# Result-retrieval / control-flow tools — counted but not shown in the brief
+# "tools used" row, since they don't reflect what work actually got done.
+_TOOL_HIDE = {
+    "TaskOutput", "TaskGet", "TaskList", "TaskStop", "TaskUpdate",
+    "ToolSearch", "AskUserQuestion", "ExitPlanMode",
+}
+# Tools we still show but push to the tail because they tend to dominate counts.
+_TOOL_DEEMPHASIZE = {"Read", "TaskCreate"}
+
+
+def _short_tool(name: str) -> str:
+    """Compact MCP tool names: mcp__claude_ai_AngelList_-_Flowdash__get-fields -> Flowdash.get-fields."""
+    if not name.startswith("mcp__"):
+        return name
+    parts = name[len("mcp__"):].split("__")
+    if len(parts) >= 2:
+        server, tool = parts[-2], parts[-1]
+        # Server segments like "claude_ai_AngelList_-_Flowdash" → take the trailing label.
+        tail = re.split(r"[-_]", server)[-1] or server
+        return f"{tail}.{tool}"
+    return name[len("mcp__"):]
+_CARTI_RE = re.compile(r"carti\s+(?:add|update|upload)[^\n|]*?(?:--slug[= ]|-s\s+)?([\w./-]+)")
+_ARTIFACT_URL_RE = re.compile(r"https?://[^\s)]*artifacts/(?:by-slug|[a-f0-9-]{8,})/[\w./-]+")
+
+
+def _load_detail(path: Path) -> SessionDetail:
+    """Heavier per-file pass: tool usage, files touched, last assistant text."""
+    d = SessionDetail()
+    last_text = None
+    bash_commands: list[str] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = obj.get("type")
+                ts = obj.get("timestamp")
+                if isinstance(ts, str):
+                    if d.first_ts is None:
+                        d.first_ts = ts
+                    d.last_ts = ts
+                if t == "user":
+                    msg = obj.get("message") or {}
+                    content = _extract_content_str(msg.get("content"))
+                    if content and not _is_noise(content):
+                        d.user_turns += 1
+                elif t == "assistant":
+                    d.assistant_turns += 1
+                    content = ((obj.get("message") or {}).get("content")) or []
+                    if isinstance(content, list):
+                        for part in content:
+                            if not isinstance(part, dict):
+                                continue
+                            pt = part.get("type")
+                            if pt == "tool_use":
+                                name = part.get("name") or "?"
+                                d.tool_counts[name] = d.tool_counts.get(name, 0) + 1
+                                inp = part.get("input") or {}
+                                if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                                    fp = inp.get("file_path")
+                                    if isinstance(fp, str) and fp not in d.files_touched:
+                                        d.files_touched.append(fp)
+                                elif name == "Bash":
+                                    cmd = inp.get("command")
+                                    if isinstance(cmd, str):
+                                        bash_commands.append(cmd)
+                            elif pt == "text":
+                                txt = part.get("text")
+                                if isinstance(txt, str) and txt.strip():
+                                    last_text = txt
+    except OSError:
+        return d
+
+    d.last_assistant_text = last_text
+
+    # Pull artifact slugs / URLs from Bash invocations.
+    seen = set()
+    for cmd in bash_commands:
+        for m in _CARTI_RE.finditer(cmd):
+            slug = m.group(1).strip(".,;:")
+            # Skip flags and other non-artifact tokens picked up by the loose regex.
+            if not slug or slug.startswith("-") or slug in seen:
+                continue
+            seen.add(slug); d.artifacts.append(slug)
+        for m in _ARTIFACT_URL_RE.finditer(cmd):
+            url = m.group(0).rstrip(".,;:")
+            if url not in seen:
+                seen.add(url); d.artifacts.append(url)
+    return d
+
+
+def _ts_epoch(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _running_session_ids(all_sessions: list[Session]) -> set[str]:
+    """Best-effort detection of which sessions have a running `claude` process.
+
+    Signals:
+      1. UUIDs appearing in `claude` process argv (most reliable: --resume <id>,
+         --session-id <id>, or `--resume /path/to/<id>.jsonl`).
+      2. For `claude` processes without an explicit session-id (e.g. plain
+         `claude --dangerously-skip-permissions`), bucket by cwd and claim the
+         top-N most-recently-modified sessions in that project as running, where
+         N is the number of such processes in that cwd.
+    """
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True, text=True, timeout=2,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+    explicit: set[str] = set()
+    pids_without_id: list[int] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Filter to bare `claude` invocations and the version-pinned binary.
+        # Skip the desktop helper processes and electron renderers.
+        if not re.search(r"(^|/)claude(\s|$)|/share/claude/versions/", line):
+            continue
+        if "Claude Helper" in line or "Claude.app" in line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        argv = parts[1]
+        ids = _UUID_RE.findall(argv)
+        if ids:
+            explicit.update(ids)
+        else:
+            pids_without_id.append(pid)
+
+    # Bucket cwd-less pids by their cwd, look up via lsof (single fork per pid).
+    by_project: dict[str, int] = {}
+    for pid in pids_without_id:
+        try:
+            lsof_out = subprocess.run(
+                ["lsof", "-a", "-p", str(pid), "-d", "cwd"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        cwd = None
+        for ln in lsof_out.splitlines():
+            cols = ln.split()
+            if len(cols) >= 9 and cols[3] == "cwd":
+                cwd = cols[-1]
+                break
+        if not cwd:
+            continue
+        proj = "-" + cwd.replace("/", "-")
+        by_project[proj] = by_project.get(proj, 0) + 1
+
+    # For each project, claim N most-recent sessions as running.
+    by_project_sessions: dict[str, list[Session]] = {}
+    for s in all_sessions:
+        by_project_sessions.setdefault(s.project_dir.name, []).append(s)
+    inferred: set[str] = set()
+    for proj, n in by_project.items():
+        rows = by_project_sessions.get(proj, [])
+        rows.sort(key=lambda x: -x.mtime)
+        for s in rows[:n]:
+            inferred.add(s.session_id)
+
+    return explicit | inferred
+
+
+def _top_dirs(paths: list[str], k: int = 3) -> list[tuple[str, int]]:
+    counts: dict[str, int] = {}
+    for p in paths:
+        d = os.path.dirname(p) or p
+        counts[d] = counts.get(d, 0) + 1
+    items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return items[:k]
+
+
+def _tokenize_query(q: str) -> list[str]:
+    return [tok for tok in re.split(r"\s+", q.strip().lower()) if tok]
+
+
+def _score(sess: Session, tokens: list[str], now: float, tau_days: float) -> float:
+    blob = sess.search_blob
+    if tokens:
+        # Every token must appear somewhere; score = sum of weighted hits.
+        match = 0.0
+        for tok in tokens:
+            count = blob.count(tok)
+            if count == 0:
+                return float("-inf")
+            # Title hits weigh more than body hits.
+            title_hits = (sess.title or "").lower().count(tok)
+            match += count + 2 * title_hits
+    else:
+        match = 1.0
+    age_days = max(0.0, (now - sess.mtime) / 86400.0)
+    recency = math.exp(-age_days / tau_days)
+    return match * recency
+
+
+def _fmt_age(seconds: float) -> str:
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    if seconds < 3600:
+        return f"{int(seconds / 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds / 3600)}h ago"
+    if seconds < 86400 * 14:
+        return f"{int(seconds / 86400)}d ago"
+    return f"{int(seconds / 86400 / 7)}w ago"
+
+
+def _truncate(s: str, n: int) -> str:
+    s = re.sub(r"\s+", " ", s.strip())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ANSI colors (auto-disabled if not a tty).
+class C:
+    enabled = sys.stdout.isatty()
+
+    @classmethod
+    def wrap(cls, s: str, code: str) -> str:
+        return f"\x1b[{code}m{s}\x1b[0m" if cls.enabled else s
+
+    @classmethod
+    def dim(cls, s):  return cls.wrap(s, "2")
+    @classmethod
+    def bold(cls, s): return cls.wrap(s, "1")
+    @classmethod
+    def cyan(cls, s): return cls.wrap(s, "36")
+    @classmethod
+    def yellow(cls, s): return cls.wrap(s, "33")
+    @classmethod
+    def green(cls, s): return cls.wrap(s, "32")
+
+
+def _term_width(default: int = 120) -> int:
+    try:
+        return shutil.get_terminal_size((default, 24)).columns
+    except OSError:
+        return default
+
+
+def _print_table(rows: list[Session], now: float, scores: list[float] | None,
+                 running: set[str]) -> None:
+    width = _term_width()
+    idx_w, age_w, proj_w = 4, 10, 18
+    score_w = 7 if scores else 0
+    # Reserve 2 cells for a status glyph (🟢 or two spaces) before the title.
+    title_w = max(20, width - idx_w - age_w - proj_w - score_w - 6)
+    pcts: list[str] = []
+    if scores:
+        top = max(scores) if scores else 0.0
+        for sc in scores:
+            pct = (sc / top * 100.0) if top > 0 else 0.0
+            pcts.append(f"{pct:3.0f}%")
+    for i, s in enumerate(rows, 1):
+        age = _fmt_age(now - s.mtime)
+        proj = _truncate(s.project_label, proj_w)
+        title = _truncate(s.display_title, title_w)
+        glyph = "🟢" if s.session_id in running else "  "
+        line = (
+            f"{C.dim(str(i).rjust(idx_w-1)):<{idx_w}}"
+            f" {C.yellow(age.ljust(age_w-1)):<{age_w}}"
+            f" {C.cyan(proj.ljust(proj_w-1)):<{proj_w}}"
+        )
+        if scores:
+            line += f" {C.green(pcts[i-1]):<{score_w}}"
+        line += f" {glyph} {title}"
+        print(line)
+
+
+def _print_details(rows: list[Session], now: float, top_n: int,
+                   running: set[str]) -> None:
+    if top_n <= 0 or not rows:
+        return
+    print()
+    print(C.bold(f"── details for top {min(top_n, len(rows))} ──"))
+    for i, s in enumerate(rows[:top_n], 1):
+        if s.path is None:
+            continue
+        d = _load_detail(s.path)
+        print()
+        flag = "🟢 " if s.session_id in running else ""
+        header = f"[{i}] {flag}{s.display_title}"
+        print(C.bold(header))
+        last_ep = _ts_epoch(d.last_ts)
+        if last_ep is None:
+            last_ep = s.mtime
+        print(f"    {C.green('Last active: ' + _fmt_age(now - last_ep))}")
+        print(f"    {C.dim('id      ')} {s.session_id}")
+        print(f"    {C.dim('cwd     ')} {s.cwd or '(unknown)'}")
+        meta = [f"{d.user_turns} turns"]
+        start_ep = _ts_epoch(d.first_ts)
+        if start_ep is not None:
+            meta.append(f"started {_fmt_age(now - start_ep)}")
+        print(f"    {C.dim('meta    ')} {' · '.join(meta)}")
+        if d.tool_counts:
+            items = [(n, c) for n, c in d.tool_counts.items() if n not in _TOOL_HIDE]
+            items.sort(key=lambda kv: (kv[0] in _TOOL_DEEMPHASIZE, -kv[1], kv[0]))
+            pieces = [f"{_short_tool(n)}×{c}" for n, c in items[:4]]
+            shown = ", ".join(pieces)
+            extra = len(items) - 4
+            if extra > 0:
+                shown += f", +{extra} more"
+            # Hard cap so the row never wraps the terminal.
+            cap = max(40, _term_width() - 14)
+            if len(shown) > cap:
+                shown = shown[: cap - 1] + "…"
+            print(f"    {C.dim('tools   ')} {shown}")
+        if d.files_touched:
+            for fp in d.files_touched[:2]:
+                print(f"    {C.dim('file    ')} {fp}")
+            if len(d.files_touched) > 2:
+                dirs = _top_dirs(d.files_touched, k=3)
+                # Show as "<dir> ×N" with a hard width cap.
+                pieces = [f"{path} ×{n}" for path, n in dirs]
+                shown = ", ".join(pieces)
+                cap = max(40, _term_width() - 14)
+                if len(shown) > cap:
+                    shown = shown[: cap - 1] + "…"
+                print(f"    {C.dim('dirs    ')} {shown}")
+        if d.artifacts:
+            for a in d.artifacts[:3]:
+                print(f"    {C.dim('artifact')} {a}")
+
+
+def _prompt(n_rows: int, has_prev: bool, has_next: bool) -> tuple[str, str | None]:
+    """Return (action, payload). action is one of:
+        'pick'   payload = "<idx>" (1-based, into the *current page*)
+        'search' payload = "<query>"
+        'next'   payload = None
+        'prev'   payload = None
+        'cancel' payload = None
+    """
+    if not sys.stdin.isatty():
+        return "cancel", None
+    nav = []
+    if has_prev: nav.append("/p prev")
+    if has_next: nav.append("/n next")
+    nav_hint = (" · " + " · ".join(nav)) if nav else ""
+    hint = C.dim(f"  (/N or 1-9 to open · text to search{nav_hint} · Enter to cancel)")
+    try:
+        raw = input(C.bold("\n> ") + hint + "\n> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "cancel", None
+    if not raw:
+        return "cancel", None
+    if raw.startswith("/"):
+        rest = raw[1:].strip()
+        rest_lc = rest.lower()
+        if rest_lc == "n":
+            return "next", None
+        if rest_lc == "p":
+            return "prev", None
+        if rest.isdigit():
+            return "pick", rest
+        return "search", rest
+    if len(raw) == 1 and raw.isdigit() and raw != "0":
+        return "pick", raw
+    return "search", raw
+
+
+def _resume(sess: Session) -> int:
+    cwd = sess.cwd or str(Path.home())
+    if not Path(cwd).exists():
+        print(f"warning: cwd {cwd!r} no longer exists, using $HOME", file=sys.stderr)
+        cwd = str(Path.home())
+    cmd = ["claude", "--resume", sess.session_id, "--dangerously-skip-permissions"]
+    print(C.dim(f"\n$ cd {cwd} && {' '.join(cmd)}\n"))
+    try:
+        os.chdir(cwd)
+    except OSError as e:
+        print(f"failed to cd: {e}", file=sys.stderr)
+        return 1
+    os.execvp(cmd[0], cmd)
+    return 1  # unreachable
+
+
+def _rank(sessions: list[Session], tokens: list[str], now: float,
+          sort_mode: str, tau: float) -> list[tuple[Session, float]]:
+    if sort_mode == "recency" or not tokens:
+        if tokens:
+            scored = [(s, _score(s, tokens, now, tau)) for s in sessions]
+            scored = [(s, sc) for s, sc in scored if sc > float("-inf")]
+        else:
+            scored = [(s, s.mtime) for s in sessions]
+        scored.sort(key=lambda x: -x[0].mtime)
+    elif sort_mode == "relevance":
+        scored = [(s, _score(s, tokens, now, 1e9)) for s in sessions]
+        scored = [(s, sc) for s, sc in scored if sc > float("-inf")]
+        scored.sort(key=lambda x: -x[1])
+    else:  # combined
+        scored = [(s, _score(s, tokens, now, tau)) for s in sessions]
+        scored = [(s, sc) for s, sc in scored if sc > float("-inf")]
+        scored.sort(key=lambda x: -x[1])
+    return scored
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        description="Find and jump to recent Claude Code sessions.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+Examples:
+  ccfind                       # top 6 by recency, then prompt
+  ccfind flowdash              # last 7 days, sessions mentioning 'flowdash'
+  ccfind --days 3 manifest     # last 3 days
+  ccfind --all couch           # no time limit
+  ccfind --sort recency foo    # force recency-only sort
+  ccfind --print foo           # just print, don't prompt
+  ccfind --limit 30
+
+At the prompt:
+  /N  or  N (1-9)   open session N (from the current page)
+  /n  /p            next / previous page
+  <text>            re-search with this query
+  <Enter>           cancel
+
+Resumed sessions are launched with --dangerously-skip-permissions.
+""",
+    )
+    p.add_argument("query", nargs="*", help="substring tokens to match (all must hit)")
+    p.add_argument("--days", type=float, default=None,
+                   help="time window in days (default: 1 with no query, 7 with query)")
+    p.add_argument("--all", action="store_true", help="no time limit")
+    p.add_argument("-n", "--limit", type=int, default=None,
+                   help="page size (default: 6 with no query, 20 with query)")
+    p.add_argument("--sort", choices=("combined", "recency", "relevance"),
+                   default="combined", help="ranking strategy when a query is given")
+    p.add_argument("--tau", type=float, default=1.0,
+                   help="recency decay (days) for combined score (default 1.0)")
+    p.add_argument("--print", action="store_true", dest="print_only",
+                   help="print rows and exit, don't prompt for selection")
+    p.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    p.add_argument("--top", type=int, default=5,
+                   help="show extra detail for the top N rows (0 to disable)")
+    args = p.parse_args(argv)
+
+    query = " ".join(args.query)
+    page = 0
+
+    while True:
+        tokens = _tokenize_query(query)
+
+        if args.all:
+            days = None
+        elif args.days is not None:
+            days = args.days
+        else:
+            days = 7.0 if tokens else 1.0
+
+        if args.limit is not None:
+            page_size = max(1, args.limit)
+        else:
+            page_size = 20 if tokens else 6
+
+        now = time.time()
+        sessions: list[Session] = []
+        for path in _iter_session_files(days):
+            s = _load_session(path)
+            if s is None:
+                continue
+            sessions.append(s)
+
+        ranked = _rank(sessions, tokens, now, args.sort, args.tau)
+        total = len(ranked)
+        max_page = max(0, (total - 1) // page_size) if total else 0
+        page = min(max(0, page), max_page)
+        start = page * page_size
+        end = start + page_size
+        scored = ranked[start:end]
+        filtered = [s for s, _ in scored]
+        score_values = [sc for _, sc in scored] if tokens else None
+        has_prev = page > 0
+        has_next = end < total
+
+        if not filtered:
+            win = "any time" if days is None else f"the last {days:g} day(s)"
+            if tokens:
+                print(f"no sessions matching {query!r} in {win}.", file=sys.stderr)
+            else:
+                print(f"no sessions in {win}.", file=sys.stderr)
+            if args.print_only or not sys.stdin.isatty():
+                return 1
+            action, payload = _prompt(0, False, False)
+            if action == "search":
+                query = payload or ""; page = 0
+                continue
+            return 1
+
+        running = _running_session_ids(sessions)
+
+        if args.json:
+            out = []
+            for s in filtered:
+                out.append({
+                    "session_id": s.session_id,
+                    "cwd": s.cwd,
+                    "mtime": s.mtime,
+                    "age_seconds": now - s.mtime,
+                    "title": s.display_title,
+                    "ai_title": s.title,
+                    "first_prompt": s.first_prompt,
+                    "last_prompt": s.last_prompt,
+                    "project": s.project_label,
+                    "running": s.session_id in running,
+                })
+            print(json.dumps(out, indent=2))
+            return 0
+
+        scope = f"matching {query!r}" if tokens else f"last {days:g}d, by recency"
+        if total > page_size:
+            header = (f"showing {start + 1}–{start + len(filtered)} of {total} ({scope})"
+                      f" · page {page + 1}/{max_page + 1}")
+        else:
+            header = f"showing {len(filtered)} session(s) ({scope})"
+        if running:
+            header += f" · 🟢 = running ({len(running)} active)"
+        print(C.dim(header))
+        _print_table(filtered, now, score_values, running)
+        _print_details(filtered, now, args.top, running)
+
+        if args.print_only:
+            return 0
+
+        action, payload = _prompt(len(filtered), has_prev, has_next)
+        if action == "cancel":
+            return 0
+        if action == "pick":
+            n = int(payload)
+            if 1 <= n <= len(filtered):
+                return _resume(filtered[n - 1])
+            print(f"out of range: {n} (page has {len(filtered)})", file=sys.stderr)
+            continue
+        if action == "next":
+            if has_next: page += 1
+            else: print("already on the last page", file=sys.stderr)
+            continue
+        if action == "prev":
+            if has_prev: page -= 1
+            else: print("already on the first page", file=sys.stderr)
+            continue
+        # action == 'search'
+        query = payload or ""
+        page = 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
