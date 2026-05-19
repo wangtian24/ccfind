@@ -38,9 +38,9 @@ ln -s "$PWD/ccfind/ccfind" ~/.local/bin/ccfind
 
 ```
 ccfind                       # top 6 recent sessions, then prompt
-ccfind flowdash              # last 7 days, sessions mentioning 'flowdash'
-ccfind --days 3 manifest     # last 3 days
-ccfind --all couch           # no time limit
+ccfind docker                # last 7 days, sessions mentioning 'docker'
+ccfind --days 3 migration    # last 3 days
+ccfind --all "memory leak"   # no time limit; both tokens must match
 ccfind --sort recency foo    # force recency-only sort
 ccfind --print foo           # just print, don't prompt
 ```
@@ -57,6 +57,18 @@ At the interactive prompt:
 Resumed sessions are launched with `--dangerously-skip-permissions`.
 
 Run `ccfind --help` for the full flag list.
+
+## Search caveats
+
+The search is deliberately simple — know what it does and doesn't do:
+
+- **Substring match only.** No fuzzy matching, no regex, no stemming. `auth` matches `authenticate`; `awt` does not match `await`.
+- **All tokens must hit (AND, not OR).** `ccfind react hooks` only returns sessions where *both* `react` and `hooks` appear somewhere. Tokens can match anywhere in the session — they don't need to be adjacent or in order.
+- **Case-insensitive.** `API`, `Api`, and `api` are equivalent.
+- **Default time window is short.** With a query, the default is the last 7 days; with no query, the last 1 day. Use `--days N` or `--all` to reach older sessions — otherwise they're invisible to the search.
+- **Noise is excluded from the index.** Local-command output, system reminders, and tool-output blocks are stripped before indexing, so something mentioned only inside those won't match. Real user prompts and assistant text do match.
+- **Title hits weigh more.** A token appearing in the session's first-user-prompt-derived title counts roughly 2× a body hit, which is why search results often surface sessions where you literally typed the term as your opening message.
+- **No content beyond what's in `~/.claude/projects/`.** If a session file was deleted, manually archived, or never written (e.g. a different machine), `ccfind` can't see it.
 
 ## License
 

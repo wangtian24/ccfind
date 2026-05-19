@@ -615,9 +615,9 @@ def main(argv: list[str] | None = None) -> int:
         epilog="""\
 Examples:
   ccfind                       # top 6 by recency, then prompt
-  ccfind flowdash              # last 7 days, sessions mentioning 'flowdash'
+  ccfind docker                # last 7 days, sessions mentioning 'docker'
   ccfind --days 3 manifest     # last 3 days
-  ccfind --all couch           # no time limit
+  ccfind --all migration       # no time limit
   ccfind --sort recency foo    # force recency-only sort
   ccfind --print foo           # just print, don't prompt
   ccfind --limit 30
