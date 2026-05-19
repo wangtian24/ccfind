@@ -572,12 +572,18 @@ def _prompt(n_rows: int, has_prev: bool, has_next: bool) -> tuple[str, str | Non
     return "search", raw
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _resume(sess: Session) -> int:
     cwd = sess.cwd or str(Path.home())
     if not Path(cwd).exists():
         print(f"warning: cwd {cwd!r} no longer exists, using $HOME", file=sys.stderr)
         cwd = str(Path.home())
-    cmd = ["claude", "--resume", sess.session_id, "--dangerously-skip-permissions"]
+    cmd = ["claude", "--resume", sess.session_id]
+    if _env_truthy("CCFIND_USE_DSP"):
+        cmd.append("--dangerously-skip-permissions")
     print(C.dim(f"\n$ cd {cwd} && {' '.join(cmd)}\n"))
     try:
         os.chdir(cwd)
@@ -628,7 +634,8 @@ At the prompt:
   <text>            re-search with this query
   <Enter>           cancel
 
-Resumed sessions are launched with --dangerously-skip-permissions.
+Set CCFIND_USE_DSP=1 to launch resumed sessions with
+--dangerously-skip-permissions (default: off).
 """,
     )
     p.add_argument("query", nargs="*", help="substring tokens to match (all must hit)")

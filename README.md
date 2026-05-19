@@ -54,9 +54,26 @@ At the interactive prompt:
 <Enter>           cancel
 ```
 
-Resumed sessions are launched with `--dangerously-skip-permissions`.
-
 Run `ccfind --help` for the full flag list.
+
+## Environment variables
+
+### `CCFIND_USE_DSP`
+
+If set to a truthy value (`1`, `true`, `yes`, `on`), resumed sessions are launched with `claude --dangerously-skip-permissions`. Defaults to **off** — i.e. resumed sessions go through Claude Code's normal permission prompts.
+
+```sh
+export CCFIND_USE_DSP=1   # opt in once for the shell
+ccfind react              # resumed session will skip permission prompts
+
+CCFIND_USE_DSP=1 ccfind   # or just for one invocation
+```
+
+Notes:
+
+- `--dangerously-skip-permissions` (DSP) tells Claude Code to auto-approve every tool call in the resumed session without prompting. It's convenient for trusted local work but bypasses the safety checks that prevent runaway commands, destructive edits, or unintended network/filesystem access. Only enable it when you understand and accept that.
+- The flag applies to the *entire* resumed session, not just the first turn.
+- If you frequently resume sessions across mixed contexts (some you trust to YOLO, some you don't), leave `CCFIND_USE_DSP` unset and only opt in per-invocation with `CCFIND_USE_DSP=1 ccfind …`.
 
 ## Search caveats
 
